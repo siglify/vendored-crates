@@ -1,3 +1,4 @@
+// Modified by Siglify, Inc. Copyright (c) 2026 Siglify, Inc. for modifications.
 //! The single bridge between a script view and GPUI's render loop.
 //!
 //! Every script-defined view, panel, or dialog body is carried by a `ScriptView`
@@ -24,7 +25,11 @@
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, Context, EntityId, IntoElement, ParentElement as _, Render, Styled as _, Window, div};
+use gpui::{
+    AbsoluteLength, AnyElement, App, Context, Element, ElementId, EntityId, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels, Render, Styled as _,
+    TextStyleRefinement, Window, div,
+};
 
 use crate::{
     engine::{ShellRuntime, ViewObject},
@@ -76,6 +81,11 @@ pub struct ScriptView {
     policy: Rc<Policy>,
     ownership: ViewOwnership,
     runtime: Rc<ShellRuntime>,
+    /// SIGLIFY: the zoom this view is drawn at instead of the app's
+    /// (`set_pixel_scale`). Views nested in it take it from the drawing.
+    pixel_scale: Option<f32>,
+    /// The zoom the current snapshot's lengths were resolved at.
+    built_scale: Option<f32>,
 }
 
 /// Which cleanup boundary this view owns.
@@ -128,6 +138,18 @@ impl ScriptView {
             error: None,
             ownership,
             runtime,
+            pixel_scale: None,
+            built_scale: None,
+        }
+    }
+
+    /// Draws this view and the views in it at `scale` instead of the app's
+    /// pixel scale (`None`: the app's again): script lengths, rem sizes and
+    /// the inherited text size. The script runs again, keeping its state.
+    pub fn set_pixel_scale(&mut self, scale: Option<f32>, cx: &mut Context<Self>) {
+        if self.pixel_scale != scale {
+            self.pixel_scale = scale;
+            cx.notify();
         }
     }
 
@@ -294,17 +316,109 @@ impl Render for ScriptView {
             self.theme = Some(theme);
             self.dirty = true;
         }
+        let scale = self.pixel_scale.or_else(crate::value::view_scale);
+        if self.built_scale != scale {
+            self.built_scale = scale;
+            self.dirty = true;
+        }
         if self.is_dirty() {
-            self.rebuild(window, cx);
+            crate::value::with_view_scale(scale, || self.rebuild(window, cx));
         }
         // HERDR: the view a ShellRoot shows leaves its spinners to it; not over an
         // error banner, which must cover them.
         let may_host = matches!(self.ownership, ViewOwnership::Root) && self.error.is_none();
-        let (built, again) = crate::materialize::build_view(cx.entity_id(), may_host, || self.draw(window, cx));
+        let (built, again) = crate::value::with_view_scale(scale, || {
+            crate::materialize::build_view(cx.entity_id(), may_host, || self.draw(window, cx))
+        });
         if again {
             crate::materialize::wake_view_now(window, cx);
         }
-        built
+        match self.pixel_scale {
+            Some(scale) => Scaled { scale, child: built }.into_any_element(),
+            None => built,
+        }
+    }
+}
+
+/// SIGLIFY: lays out, prepaints and paints a view's elements at its own zoom:
+/// the views nested in it, lengths resolved while drawing, rem sizes and the
+/// text size it inherits.
+struct Scaled {
+    scale: f32,
+    child: AnyElement,
+}
+
+impl Scaled {
+    fn scoped<R>(&mut self, window: &mut Window, f: impl FnOnce(&mut AnyElement, &mut Window) -> R) -> R {
+        let ratio = crate::value::view_ratio(self.scale);
+        let rem: Pixels = window.rem_size() * ratio;
+        // A size in rems follows the rem size; only one in pixels needs scaling.
+        let text = match window.text_style().font_size {
+            AbsoluteLength::Pixels(size) => Some(TextStyleRefinement { font_size: Some((size * ratio).into()), ..Default::default() }),
+            AbsoluteLength::Rems(_) => None,
+        };
+        let child = &mut self.child;
+        crate::value::with_view_scale(Some(self.scale), || {
+            window.with_rem_size(Some(rem), |window| window.with_text_style(text, |window| f(child, window)))
+        })
+    }
+}
+
+impl IntoElement for Scaled {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for Scaled {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.scoped(window, |child, window| child.request_layout(window, cx)), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: gpui::Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.scoped(window, |child, window| {
+            child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: gpui::Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.scoped(window, |child, window| child.paint(window, cx));
     }
 }
 
