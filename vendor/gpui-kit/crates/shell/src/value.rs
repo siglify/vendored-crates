@@ -1,3 +1,4 @@
+// Modified by Siglify, Inc. Copyright (c) 2026 Siglify, Inc. for modifications.
 //! Script ↔ Rust value conversion.
 //!
 //! Every coercion lives here so the rules are defined once: a bare number is
@@ -7,6 +8,7 @@
 
 use crate::error::{Result as ShellResult, ShellError};
 use gpui::{Hsla, Pixels, px, rgba};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 // HERDR: one app-wide zoom applied to every pixel length a script writes, so
@@ -18,8 +20,38 @@ pub fn set_pixel_scale(scale: f32) {
     PIXEL_SCALE.store(scale.to_bits(), Ordering::Relaxed);
 }
 
+fn app_pixel_scale() -> f32 {
+    f32::from_bits(PIXEL_SCALE.load(Ordering::Relaxed))
+}
+
+thread_local! {
+    // SIGLIFY: a view drawn at a zoom of its own (`ScriptView::set_pixel_scale`)
+    // holds it here while its script builds and its elements lay out and paint,
+    // so nested views and lengths resolved at paint time follow it too.
+    static VIEW_SCALE: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// The zoom of the view being built or drawn, if it has its own.
+pub(crate) fn view_scale() -> Option<f32> {
+    VIEW_SCALE.get()
+}
+
+/// Runs `f` with `scale` as the zoom of script pixel lengths (`None`: as it is).
+pub(crate) fn with_view_scale<R>(scale: Option<f32>, f: impl FnOnce() -> R) -> R {
+    let Some(scale) = scale else { return f() };
+    let outer = VIEW_SCALE.replace(Some(scale));
+    let result = f();
+    VIEW_SCALE.set(outer);
+    result
+}
+
+/// How much bigger than the app a view at `scale` is drawn.
+pub(crate) fn view_ratio(scale: f32) -> f32 {
+    scale / app_pixel_scale()
+}
+
 pub(crate) fn scaled_px(value: f32) -> Pixels {
-    px(value * f32::from_bits(PIXEL_SCALE.load(Ordering::Relaxed)))
+    px(value * VIEW_SCALE.get().unwrap_or_else(app_pixel_scale))
 }
 
 /// A script argument after bridging, stored in the spec arena.
